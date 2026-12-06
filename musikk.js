@@ -69,7 +69,7 @@ async function api(path, opt = {}, retry = 2) {
   if (r.status === 429 && retry) { await new Promise(f => setTimeout(f, (+r.headers.get('Retry-After') || 2) * 1000)); return api(path, opt, retry - 1) }
   if (r.status === 204 || r.status === 202) return null;
   const j = await r.json().catch(() => null);
-  if (!r.ok) { const e = new Error(j?.error?.message || 'Spotify-feil ' + r.status); e.status = r.status; e.reason = j?.error?.reason; throw e }
+  if (!r.ok) { const e = new Error((j?.error?.message || j?.error_description || 'Spotify-feil') + ' (' + r.status + ')'); e.status = r.status; e.reason = j?.error?.reason; throw e }
   return j;
 }
 async function loadPlaylists() {
@@ -87,7 +87,7 @@ async function playlistTracks(id) {
   while (url) {
     let j;
     try { j = await api(url) } catch (e) {
-      if (e.status === 404 && url.includes('/tracks?')) { url = url.replace('/tracks?', '/items?'); continue }  // nyere navn på samme endepunkt
+      if ([403, 404, 410].includes(e.status) && url.includes('/tracks?')) { url = url.replace('/tracks?', '/items?'); continue }  // nyere navn på samme endepunkt
       throw e;
     }
     for (const it of j.items || []) { const t = it.track || it.item; if (t && t.id && !t.is_local && (t.type || 'track') === 'track') out.push(t) }
@@ -192,12 +192,24 @@ async function playBlock(k, segIndex) {
   const tr = pick(b.i, need); if (!tr.length) return;
   curTracks = tr; cur = k;
   try {
-    const dev = M.device ? '?device_id=' + encodeURIComponent(M.device) : '';
-    await api('/me/player/play' + dev, { method: 'PUT', body: JSON.stringify({ uris: tr.map(t => t.uri), position_ms: M.startMid ? Math.min(45000, Math.floor(tr[0].d / 4)) : 0 }) });
+    await playUris(tr);
     status(tr[0]);
     clearTimeout(poll); poll = setTimeout(nowPlaying, 2500);
-  } catch (e) {
-    status(null, e.reason === 'NO_ACTIVE_DEVICE' || e.status === 404 ? 'Fant ikke Spotify – åpne Spotify-appen på telefonen' : 'Musikk: ' + e.message);
+  } catch (e) { status(null, why(e)) }
+}
+const why = e => e.status === 403 && /premium/i.test(e.message + e.reason) ? 'Spotify krever Premium for å styre avspilling'
+  : e.reason === 'NO_ACTIVE_DEVICE' || e.status === 404 ? 'Fant ikke Spotify – åpne Spotify-appen, trykk play og pause én gang, og prøv igjen'
+  : 'Musikk: ' + e.message;
+async function playUris(tr) {
+  const body = JSON.stringify({ uris: tr.map(t => t.uri), position_ms: M.startMid ? Math.min(45000, Math.floor(tr[0].d / 4)) : 0 });
+  const go = () => api('/me/player/play' + (M.device ? '?device_id=' + encodeURIComponent(M.device) : ''), { method: 'PUT', body });
+  try { return await go() } catch (e) {
+    if (!(e.status === 404 || e.reason === 'NO_ACTIVE_DEVICE')) throw e;
+    M.device = ''; await loadDevices();                       // enhets-id kan ha endret seg: finn telefonen på nytt
+    if (!M.device) throw e;
+    await api('/me/player', { method: 'PUT', body: JSON.stringify({ device_ids: [M.device], play: false }) }).catch(() => {});
+    await wait(700);
+    return go();
   }
 }
 function status(t, err) {
@@ -220,7 +232,10 @@ async function setVol(v) { if (!M.device) return; try { await api(`/me/player/vo
 
 TK.onStart = async list => {
   active = !!ready(); segs = list; cur = -1; used.clear(); status(null);
-  if (!active) return;
+  if (!active) {
+    if (M.on && M.clientId) status(null, !tok ? 'Musikk: ikke koblet til Spotify (se «Musikk fra Spotify»)' : 'Musikk: ingen sanger analysert – velg spillelister og trykk «Analyser tempo»');
+    return;
+  }
   planBlocks(segs);
   try {
     await loadDevices();
@@ -229,7 +244,7 @@ TK.onStart = async list => {
     const dev = M.device ? '&device_id=' + encodeURIComponent(M.device) : '';
     api('/me/player/shuffle?state=false' + dev, { method: 'PUT' }).catch(() => {});
     api('/me/player/repeat?state=off' + dev, { method: 'PUT' }).catch(() => {});
-    if (!M.device) status(null, 'Fant ikke Spotify – åpne Spotify-appen på telefonen');
+    if (!M.device) status(null, 'Fant ikke Spotify – åpne Spotify-appen, trykk play og pause én gang, og prøv igjen');
   } catch (e) { status(null, 'Musikk: ' + e.message) }
 };
 TK.onSegment = (k, o) => {
@@ -297,7 +312,7 @@ function ui() {
     <p class="note">Åpne Spotify-appen på telefonen før du starter økta, ellers finner ikke klokka den.</p>
     <label class="ck"><input type="checkbox" id="mDuck"${M.duck ? ' checked' : ''}> Skru ned musikken når klokka snakker</label>
     <label class="ck"><input type="checkbox" id="mMid"${M.startMid ? ' checked' : ''}> Start sangene et stykke inn (hopp over rolig intro)</label>
-    <div class="mRow"><button class="btn" id="mTest">Test: spill en Hard-sang</button><button class="btn" id="mOut">Koble fra Spotify</button></div>`;
+    <div class="mRow"><button class="btn pri" id="mDiag">Sjekk musikk</button><button class="btn" id="mTest">Test: spill en Hard-sang</button><button class="btn" id="mOut">Koble fra Spotify</button></div>`;
   $('mOnCk').onchange = e => { M.on = e.target.checked; saveM(); document.body.classList.toggle('mus', M.on); TK.rerender?.() };
   $('mAn').onclick = analyse;
   box.querySelectorAll('[data-r]').forEach(el => el.onchange = () => { const v = Math.max(40, Math.min(250, +el.value || 0)); M.ranges[el.dataset.r][+el.dataset.x] = v; saveM(); ui() });
@@ -306,11 +321,33 @@ function ui() {
   $('mDev').onchange = e => { M.device = e.target.value; saveM() };
   $('mDevR').onclick = () => devUi();
   $('mOut').onclick = logout;
+  $('mDiag').onclick = diagnose;
   $('mTest').onclick = async () => {
-    try { await loadDevices(); devUi(true); active = true; segs = [{ t: 'stake', s: 240, i: 'hard', b: 0 }]; blocks = [{ i: 'hard', start: 0, dur: 240 }]; await playBlock(0, 0); active = false; msg = $('np')?.textContent ? 'Spiller nå: ' + $('np').textContent : ''; }
-    catch (e) { msg = e.message } ui();
+    try {
+      if (!lib.tracks.length) throw new Error('Ingen sanger analysert ennå – trykk «Analyser tempo» først.');
+      await loadDevices(); used.clear();
+      const tr = pick('hard', 240); if (!tr.length) throw new Error('Fant ingen sanger.');
+      await playUris(tr); msg = 'Spiller nå: ' + tr[0].name + ' – ' + tr[0].ar + (tr[0].bpm ? ' · ' + tr[0].bpm + ' BPM' : '');
+    } catch (e) { msg = e.status ? why(e) : e.message }
+    ui();
   };
   plUi(); devUi(true);
+}
+async function diagnose() {
+  const out = [], line = (ok, t) => out.push((ok ? 'OK – ' : 'FEIL – ') + t);
+  const show = () => { msg = ''; const el = $('mDiagOut') || Object.assign(document.createElement('pre'), { id: 'mDiagOut', className: 'mDiag' }); $('musUi').prepend(el); el.textContent = out.join('\n') };
+  line(location.protocol === 'https:', 'Adresse: ' + REDIRECT + ' (skal stå slik under Redirect URIs hos Spotify)');
+  line(!!M.clientId, 'Client ID lagret'); line(!!tok, 'Innlogget i Spotify'); show();
+  if (!tok) return;
+  try { const me = await api('/me'); line(true, 'Konto: ' + (me.display_name || me.id) + ' – abonnement: ' + (me.product || 'ukjent')); if (me.product && me.product !== 'premium') line(false, 'Styring av avspilling krever Premium') }
+  catch (e) { line(false, 'Kontoinfo: ' + e.message) } show();
+  line(M.sel.length > 0, M.sel.length + ' spillelister valgt');
+  const c = counts(); line(lib.tracks.length > 0, `${lib.tracks.length} sanger analysert (Rolig ${c.rolig}, Moderat ${c.moderat}, Hard ${c.hard}, Maks ${c.maks}, ukjent ${c['']})`);
+  if (M.sel[0]) { try { const t = await playlistTracks(M.sel[0]); line(t.length > 0, `Les spilleliste: ${t.length} sanger`) } catch (e) { line(false, 'Les spilleliste: ' + e.message) } show() }
+  try { const d = await jsonp('https://api.deezer.com/track/3135556'); line(d && d.bpm !== undefined, 'Tempo-kilde (Deezer) svarer') } catch (e) { line(false, 'Tempo-kilde (Deezer): ' + e.message) } show();
+  try { M.device = ''; await loadDevices(); line(devices.length > 0, devices.length ? 'Enheter: ' + devices.map(d => d.name + (d.is_active ? ' (aktiv)' : '')).join(', ') : 'Ingen Spotify-enhet funnet – åpne Spotify-appen og trykk play/pause én gang') }
+  catch (e) { line(false, 'Enheter: ' + e.message) } show();
+  devUi(true);
 }
 async function plUi() {
   const el = $('mPl'); if (!el) return;
@@ -351,6 +388,7 @@ css.textContent = `#musUi h3{font:800 16px Figtree,sans-serif;margin:20px 0 8px}
 .mRng input{width:100%;height:44px;border:1px solid var(--line);border-radius:10px;background:var(--card);text-align:center;font-size:16px}
 .mErr{background:#ffe1df;color:#7a120c;padding:10px 12px;border-radius:10px;font-size:15px}
 .mOn{font-size:17px}
+.mDiag{background:var(--card);border-radius:10px;padding:12px;font:13px/1.5 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0}
 @media(max-width:600px){.mPi{grid-template-columns:minmax(0,1fr)}.mPi select{width:100%}}`;
 document.head.appendChild(css);
 
