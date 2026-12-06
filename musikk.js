@@ -82,20 +82,23 @@ async function loadDevices() {
   if (!devices.some(d => d.id === M.device)) { const d = devices.find(d => d.is_active) || devices.find(d => d.type === 'Smartphone') || devices[0]; M.device = d?.id || ''; saveM() }
 }
 async function playlistTracks(id) {
-  const fields = 'items(track(id,uri,name,duration_ms,is_local,type,artists(name),external_ids(isrc))),next';
-  const out = []; let url = `/playlists/${id}/tracks?limit=100&fields=${encodeURIComponent(fields)}`;
+  // Spotify har endret navn: /items med «item» (nytt) og /tracks med «track» (gammelt). Vi leser begge, uten feltfilter.
+  const out = []; let url = `/playlists/${id}/items?limit=50`, tried = false;
   while (url) {
     let j;
     try { j = await api(url) } catch (e) {
-      if ([403, 404, 410].includes(e.status) && url.includes('/tracks?')) { url = url.replace('/tracks?', '/items?'); continue }  // nyere navn på samme endepunkt
+      if (!tried && [400, 403, 404, 410].includes(e.status)) { tried = true; url = `/playlists/${id}/tracks?limit=50`; continue }
       throw e;
     }
-    for (const it of j.items || []) { const t = it.track || it.item; if (t && t.id && !t.is_local && (t.type || 'track') === 'track') out.push(t) }
+    tried = true;
+    for (const it of j.items || []) {
+      const t = it.item || it.track;
+      if (t && t.id && !t.is_local && (t.type || 'track') === 'track') out.push(t);
+    }
     url = j.next;
   }
   return out;
 }
-
 /* ---------- Tempo (BPM) fra Deezer ---------- */
 let jn = 0;
 function jsonp(url) {
@@ -151,6 +154,7 @@ async function analyse() {
     ls.set('bpm', bpmCache);
     lib = { at: new Date().toLocaleString('nb-NO', { dateStyle: 'short', timeStyle: 'short' }), tracks: list.map(({ _t, ...t }) => ({ ...t, bpm: bpmCache[t.id] || 0 })) };
     ls.set('lib', lib);
+    if (!list.length) msg = 'Fant ingen sanger i de valgte spillelistene. Trykk «Sjekk musikk» og send meg resultatet.';
   } catch (e) { msg = 'Analysen stoppet: ' + e.message }
   busy = false; ui();
 }
@@ -339,11 +343,11 @@ async function diagnose() {
   line(location.protocol === 'https:', 'Adresse: ' + REDIRECT + ' (skal stå slik under Redirect URIs hos Spotify)');
   line(!!M.clientId, 'Client ID lagret'); line(!!tok, 'Innlogget i Spotify'); show();
   if (!tok) return;
-  try { const me = await api('/me'); line(true, 'Konto: ' + (me.display_name || me.id) + ' – abonnement: ' + (me.product || 'ukjent')); if (me.product && me.product !== 'premium') line(false, 'Styring av avspilling krever Premium') }
+  try { const me = await api('/me'); line(true, 'Konto: ' + (me.display_name || me.id) + (me.product ? ' – abonnement: ' + me.product : '')); if (me.product && me.product !== 'premium') line(false, 'Styring av avspilling krever Premium') }
   catch (e) { line(false, 'Kontoinfo: ' + e.message) } show();
   line(M.sel.length > 0, M.sel.length + ' spillelister valgt');
   const c = counts(); line(lib.tracks.length > 0, `${lib.tracks.length} sanger analysert (Rolig ${c.rolig}, Moderat ${c.moderat}, Hard ${c.hard}, Maks ${c.maks}, ukjent ${c['']})`);
-  if (M.sel[0]) { try { const t = await playlistTracks(M.sel[0]); line(t.length > 0, `Les spilleliste: ${t.length} sanger`) } catch (e) { line(false, 'Les spilleliste: ' + e.message) } show() }
+  if (M.sel[0]) { try { const t = await playlistTracks(M.sel[0]); line(t.length > 0, `Les spilleliste: ${t.length} sanger` + (t[0] ? ` (f.eks. «${t[0].name}», ISRC ${t[0].external_ids?.isrc ? 'finnes' : 'mangler – tempo søkes på navn'})` : '')) } catch (e) { line(false, 'Les spilleliste: ' + e.message) } show() }
   try { const d = await jsonp('https://api.deezer.com/track/3135556'); line(d && d.bpm !== undefined, 'Tempo-kilde (Deezer) svarer') } catch (e) { line(false, 'Tempo-kilde (Deezer): ' + e.message) } show();
   try { M.device = ''; await loadDevices(); line(devices.length > 0, devices.length ? 'Enheter: ' + devices.map(d => d.name + (d.is_active ? ' (aktiv)' : '')).join(', ') : 'Ingen Spotify-enhet funnet – åpne Spotify-appen og trykk play/pause én gang') }
   catch (e) { line(false, 'Enheter: ' + e.message) } show();
