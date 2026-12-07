@@ -25,6 +25,12 @@ let tok = ls.get('sptok', null);           // {a, r, exp}
 let lib = ls.get('lib', { at: '', tracks: [] });
 let bpmCache = ls.get('bpm', {});          // spotifyId -> bpm (0 = ukjent)
 let playlists = [], devices = [], busy = false, msg = '';
+/* «Der Spotify spiller nå»: wifi-høyttalere (Google Cast) står ikke i Spotifys enhetsliste.
+   Da sendes kommandoene uten enhets-id, og Spotify bruker enheten som spiller akkurat nå. */
+const ACTIVE = 'ACTIVE';
+const isAct = () => M.device === ACTIVE;
+const devQ = pre => M.device && !isAct() ? pre + 'device_id=' + encodeURIComponent(M.device) : '';
+const NO_ACT = 'Spotify spiller ikke på noen høyttaler nå – start en sang på høyttaleren i Spotify-appen, og prøv igjen';
 
 /* ---------- Innlogging (PKCE) ---------- */
 const b64url = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -79,7 +85,7 @@ async function loadPlaylists() {
 }
 async function loadDevices() {
   const j = await api('/me/player/devices'); devices = j?.devices || [];
-  if (!devices.some(d => d.id === M.device)) { const d = devices.find(d => d.is_active) || devices.find(d => d.type === 'Smartphone') || devices[0]; M.device = d?.id || ''; saveM() }
+  if (!isAct() && !devices.some(d => d.id === M.device)) { const d = devices.find(d => d.is_active) || devices.find(d => d.type === 'Smartphone') || devices[0]; M.device = d?.id || ''; saveM() }
 }
 async function playlistTracks(id) {
   // Spotify har endret navn: /items med «item» (nytt) og /tracks med «track» (gammelt). Vi leser begge, uten feltfilter.
@@ -202,13 +208,14 @@ async function playBlock(k, segIndex) {
   } catch (e) { status(null, why(e)) }
 }
 const why = e => e.status === 403 && /premium/i.test(e.message + e.reason) ? 'Spotify krever Premium for å styre avspilling'
+  : (e.reason === 'NO_ACTIVE_DEVICE' || e.status === 404) && isAct() ? NO_ACT
   : e.reason === 'NO_ACTIVE_DEVICE' || e.status === 404 ? 'Fant ikke Spotify – åpne Spotify-appen, trykk play og pause én gang, og prøv igjen'
   : 'Musikk: ' + e.message;
 async function playUris(tr) {
   const body = JSON.stringify({ uris: tr.map(t => t.uri), position_ms: M.startMid ? Math.min(45000, Math.floor(tr[0].d / 4)) : 0 });
-  const go = () => api('/me/player/play' + (M.device ? '?device_id=' + encodeURIComponent(M.device) : ''), { method: 'PUT', body });
+  const go = () => api('/me/player/play' + devQ('?'), { method: 'PUT', body });
   try { return await go() } catch (e) {
-    if (!(e.status === 404 || e.reason === 'NO_ACTIVE_DEVICE')) throw e;
+    if (!(e.status === 404 || e.reason === 'NO_ACTIVE_DEVICE') || isAct()) throw e;   // «spiller nå»: aldri bytt til telefonen i det stille
     M.device = ''; await loadDevices();                       // enhets-id kan ha endret seg: finn telefonen på nytt
     if (!M.device) throw e;
     await api('/me/player', { method: 'PUT', body: JSON.stringify({ device_ids: [M.device], play: false }) }).catch(() => {});
@@ -232,7 +239,7 @@ async function nowPlaying() {
   } catch (e) {}
   clearTimeout(poll); poll = setTimeout(nowPlaying, 10000);
 }
-async function setVol(v) { if (!M.device) return; try { await api(`/me/player/volume?volume_percent=${Math.round(v)}&device_id=${encodeURIComponent(M.device)}`, { method: 'PUT' }) } catch (e) {} }
+async function setVol(v) { if (!M.device) return; try { await api(`/me/player/volume?volume_percent=${Math.round(v)}` + devQ('&'), { method: 'PUT' }) } catch (e) {} }
 
 TK.onStart = async list => {
   active = !!ready(); segs = list; cur = -1; used.clear(); status(null);
@@ -243,12 +250,13 @@ TK.onStart = async list => {
   planBlocks(segs);
   try {
     await loadDevices();
-    const d = devices.find(d => d.id === M.device);
+    const d = isAct() ? (await api('/me/player').catch(() => null))?.device : devices.find(d => d.id === M.device);
     baseVol = d?.supports_volume !== false ? (d?.volume_percent ?? null) : null;
-    const dev = M.device ? '&device_id=' + encodeURIComponent(M.device) : '';
+    const dev = devQ('&');
     api('/me/player/shuffle?state=false' + dev, { method: 'PUT' }).catch(() => {});
     api('/me/player/repeat?state=off' + dev, { method: 'PUT' }).catch(() => {});
     if (!M.device) status(null, 'Fant ikke Spotify – åpne Spotify-appen, trykk play og pause én gang, og prøv igjen');
+    else if (isAct() && !d) status(null, NO_ACT);
   } catch (e) { status(null, 'Musikk: ' + e.message) }
 };
 TK.onSegment = (k, o) => {
@@ -257,12 +265,12 @@ TK.onSegment = (k, o) => {
 };
 TK.onPause = p => {
   if (!active) return;
-  const dev = M.device ? '?device_id=' + encodeURIComponent(M.device) : '';
+  const dev = devQ('?');
   api(p ? '/me/player/pause' + dev : '/me/player/play' + dev, { method: 'PUT' }).catch(() => {});
 };
 const end = () => {
   if (!active) return; active = false; clearTimeout(poll); clearTimeout(duckT);
-  const dev = M.device ? '?device_id=' + encodeURIComponent(M.device) : '';
+  const dev = devQ('?');
   setTimeout(() => api('/me/player/pause' + dev, { method: 'PUT' }).catch(() => {}), 3500);
   if (ducked && baseVol != null) setVol(baseVol); ducked = false;
 };
@@ -313,7 +321,7 @@ function ui() {
     <p class="note">Sanger med halvt eller dobbelt tempo teller også (80 BPM passer til 160). Velg intensitet per intervall i listen over.</p>
     <h3>3. Avspilling</h3>
     <div class="mRow"><select id="mDev" aria-label="Spotify-enhet"><option value="">Henter enheter …</option></select><button class="btn" id="mDevR">Oppdater</button></div>
-    <p class="note">Åpne Spotify-appen på telefonen før du starter økta, ellers finner ikke klokka den.</p>
+    <p class="note">Åpne Spotify-appen på telefonen før du starter økta, ellers finner ikke klokka den. Wifi-høyttaler: start en sang på høyttaleren i Spotify-appen, og velg «Der Spotify spiller nå» her.</p>
     <label class="ck"><input type="checkbox" id="mDuck"${M.duck ? ' checked' : ''}> Skru ned musikken når klokka snakker</label>
     <label class="ck"><input type="checkbox" id="mMid"${M.startMid ? ' checked' : ''}> Start sangene et stykke inn (hopp over rolig intro)</label>
     <div class="mRow"><button class="btn pri" id="mDiag">Sjekk musikk</button><button class="btn" id="mTest">Test: spill en Hard-sang</button><button class="btn" id="mOut">Koble fra Spotify</button></div>`;
@@ -349,8 +357,10 @@ async function diagnose() {
   const c = counts(); line(lib.tracks.length > 0, `${lib.tracks.length} sanger analysert (Rolig ${c.rolig}, Moderat ${c.moderat}, Hard ${c.hard}, Maks ${c.maks}, ukjent ${c['']})`);
   if (M.sel[0]) { try { const t = await playlistTracks(M.sel[0]); line(t.length > 0, `Les spilleliste: ${t.length} sanger` + (t[0] ? ` (f.eks. «${t[0].name}», ISRC ${t[0].external_ids?.isrc ? 'finnes' : 'mangler – tempo søkes på navn'})` : '')) } catch (e) { line(false, 'Les spilleliste: ' + e.message) } show() }
   try { const d = await jsonp('https://api.deezer.com/track/3135556'); line(d && d.bpm !== undefined, 'Tempo-kilde (Deezer) svarer') } catch (e) { line(false, 'Tempo-kilde (Deezer): ' + e.message) } show();
-  try { M.device = ''; await loadDevices(); line(devices.length > 0, devices.length ? 'Enheter: ' + devices.map(d => d.name + (d.is_active ? ' (aktiv)' : '')).join(', ') : 'Ingen Spotify-enhet funnet – åpne Spotify-appen og trykk play/pause én gang') }
+  try { if (!isAct()) M.device = ''; await loadDevices(); line(devices.length > 0, devices.length ? 'Enheter: ' + devices.map(d => d.name + (d.is_active ? ' (aktiv)' : '')).join(', ') : 'Ingen Spotify-enhet funnet – åpne Spotify-appen og trykk play/pause én gang') }
   catch (e) { line(false, 'Enheter: ' + e.message) } show();
+  try { const p = await api('/me/player'); line(!!p?.device, p?.device ? 'Spotify spiller nå på: ' + p.device.name + ' (' + p.device.type + ')' + (p.device.supports_volume === false ? ' – lydstyrken kan ikke styres herfra' : '') : 'Spotify spiller ikke på noen enhet akkurat nå') }
+  catch (e) { line(false, 'Spiller nå: ' + e.message) } show();
   devUi(true);
 }
 async function plUi() {
@@ -369,7 +379,8 @@ async function plUi() {
 async function devUi(quiet) {
   const el = $('mDev'); if (!el) return;
   try { await loadDevices() } catch (e) { if (!quiet) msg = e.message }
-  el.innerHTML = devices.length ? devices.map(d => `<option value="${esc(d.id)}"${d.id === M.device ? ' selected' : ''}></option>`).join('') : '<option value="">Ingen enhet – åpne Spotify-appen</option>';
+  el.innerHTML = (devices.length ? devices.map(d => `<option value="${esc(d.id)}"${d.id === M.device ? ' selected' : ''}></option>`).join('') : '<option value="">Ingen enhet – åpne Spotify-appen</option>')
+    + `<option value="${ACTIVE}"${isAct() ? ' selected' : ''}>Der Spotify spiller nå (wifi-høyttaler)</option>`;
   devices.forEach((d, k) => { if (el.options[k]) el.options[k].textContent = `${d.name} (${d.type === 'Smartphone' ? 'mobil' : d.type})${d.is_active ? ' – aktiv' : ''}` });
 }
 
